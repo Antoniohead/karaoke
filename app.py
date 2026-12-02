@@ -1,12 +1,15 @@
 import streamlit as st
 import pandas as pd
 import qrcode
+import base64
 import io
 import re
 import time
 import uuid
 import urllib.parse
+from PIL import Image
 from supabase import create_client, Client
+from youtubesearchpython import VideosSearch
 
 # --- CONFIGURAÇÃO DA PÁGINA ---
 st.set_page_config(
@@ -29,9 +32,49 @@ except Exception:
     st.error("⚠️ Configure `SUPABASE_URL` e `SUPABASE_KEY` nos Secrets do Streamlit Cloud.")
     st.stop()
 
-# Token único por sessão do navegador para evitar votos duplicados
+# Token único por sessão para controle de votos por aparelho
 if "device_token" not in st.session_state:
     st.session_state["device_token"] = str(uuid.uuid4())
+
+# --- UTILITÁRIOS DE IMAGEM E MOLDURA ---
+def arquivo_para_data_url(uploaded_file, max_width=1920):
+    """Converte imagem enviada (PNG/JPG) em Data URL otimizado para salvar no banco."""
+    if uploaded_file is None:
+        return ""
+    img = Image.open(uploaded_file)
+    formato = "PNG" if uploaded_file.type == "image/png" else "JPEG"
+    if img.width > max_width:
+        ratio = max_width / float(img.width)
+        nova_alt = int(float(img.height) * ratio)
+        img = img.resize((max_width, nova_alt), Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    if formato == "PNG":
+        img.save(buf, format="PNG", optimize=True)
+        mime = "image/png"
+    else:
+        if img.mode in ("RGBA", "P"):
+            img = img.convert("RGB")
+        img.save(buf, format="JPEG", quality=85, optimize=True)
+        mime = "image/jpeg"
+    b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
+    return f"data:{mime};base64,{b64}"
+
+def gerar_qr_code_bytes(link):
+    qr = qrcode.QRCode(version=1, box_size=10, border=2)
+    qr.add_data(link)
+    qr.make(fit=True)
+    img = qr.make_image(fill_color="black", back_color="white")
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    buf.seek(0)
+    return buf
+
+def extrair_youtube_id(url):
+    if not url:
+        return None
+    padrao = r"(?:v=|\/|youtu\.be\/|embed\/)([0-9A-Za-z_-]{11})"
+    match = re.search(padrao, url)
+    return match.group(1) if match else None
 
 # --- FUNÇÕES DE BANCO DE DADOS ---
 def carregar_config():
@@ -43,13 +86,14 @@ def carregar_config():
         pass
     return {
         "id": 1,
-        "nome_evento": "KARAOKÊ SHOW",
+        "nome_evento": "CHAMPIONS LEAGUE EXPERIENCE BRASIL",
         "subtitulo": "Escaneie o QR Code, entre na fila e vote nos cantores!",
-        "cor_fundo": "#0D0B14",
-        "cor_secundaria": "#1E192B",
-        "cor_destaque": "#00F5D4",
+        "cor_fundo": "#07133B",
+        "cor_secundaria": "#0D256E",
+        "cor_destaque": "#00E5FF",
         "cor_texto": "#FFFFFF",
         "logo_url": "",
+        "moldura_url": "",
         "pedidos_abertos": True,
         "votacao_aberta": True,
         "url_base_app": ""
@@ -78,7 +122,6 @@ def adicionar_na_fila_db(cantor, musica, artista, youtube_url):
     supabase.table("karaoke_fila").insert(payload).execute()
 
 def registrar_voto_db(apresentacao_id, device_token, nota):
-    # Salva ou atualiza o voto deste aparelho para a apresentação atual
     supabase.table("karaoke_votos").upsert(
         {
             "apresentacao_id": int(apresentacao_id),
@@ -88,7 +131,6 @@ def registrar_voto_db(apresentacao_id, device_token, nota):
         on_conflict="apresentacao_id,device_token"
     ).execute()
 
-    # Recalcula a média e o total de votos da apresentação
     res_votos = supabase.table("karaoke_votos").select("nota").eq("apresentacao_id", int(apresentacao_id)).execute()
     lista_notas = [v["nota"] for v in (res_votos.data or [])]
     qtd = len(lista_notas)
@@ -118,32 +160,12 @@ def limpar_evento_db():
     supabase.table("karaoke_fila").delete().neq("id", 0).execute()
 
 def obter_top_5_ranking(fila_atual):
-    # Considera apresentações concluídas ou no palco que já receberam pelo menos 1 voto
     avaliados = [
         i for i in fila_atual
         if i["status"] in ("concluido", "cantando") and (i.get("total_votos") or 0) > 0
     ]
-    # Ordena por maior nota média e desempata por maior quantidade de votos
     avaliados.sort(key=lambda x: (float(x.get("nota_media") or 0.0), int(x.get("total_votos") or 0)), reverse=True)
     return avaliados[:5]
-
-# --- UTILITÁRIOS ---
-def gerar_qr_code_bytes(link):
-    qr = qrcode.QRCode(version=1, box_size=10, border=2)
-    qr.add_data(link)
-    qr.make(fit=True)
-    img = qr.make_image(fill_color="black", back_color="white")
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    buf.seek(0)
-    return buf
-
-def extrair_youtube_id(url):
-    if not url:
-        return None
-    padrao = r"(?:v=|\/|youtu\.be\/|embed\/)([0-9A-Za-z_-]{11})"
-    match = re.search(padrao, url)
-    return match.group(1) if match else None
 
 # --- CARREGAR DADOS E ROTA ---
 cfg = carregar_config()
@@ -153,15 +175,26 @@ query_params = st.query_params
 tela_ativa = query_params.get("tela", "admin").lower()
 chroma_mode = query_params.get("chroma", "0") == "1"
 
-cor_fundo = "#00FF00" if (tela_ativa == "projecao" and chroma_mode) else (cfg.get("cor_fundo") or "#0D0B14")
-cor_sec = cfg.get("cor_secundaria") or "#1E192B"
-cor_dest = cfg.get("cor_destaque") or "#00F5D4"
+cor_fundo = "#00FF00" if (tela_ativa == "projecao" and chroma_mode) else (cfg.get("cor_fundo") or "#07133B")
+cor_sec = cfg.get("cor_secundaria") or "#0D256E"
+cor_dest = cfg.get("cor_destaque") or "#00E5FF"
 cor_txt = cfg.get("cor_texto") or "#FFFFFF"
+moldura_src = cfg.get("moldura_url", "").strip()
+
+bg_css = f"background-color: {cor_fundo};"
+if moldura_src and tela_ativa in ("projecao", "letra") and not chroma_mode:
+    bg_css = f"""
+        background-color: {cor_fundo};
+        background-image: url("{moldura_src}");
+        background-size: 100% 100%;
+        background-repeat: no-repeat;
+        background-position: center center;
+    """
 
 st.markdown(f"""
     <style>
     .stApp {{
-        background-color: {cor_fundo};
+        {bg_css}
         color: {cor_txt};
     }}
     .card-karaoke {{
@@ -206,19 +239,21 @@ st.markdown(f"""
 """, unsafe_allow_html=True)
 
 # ==============================================================================
-# TELA 4: CELULAR DO CONVIDADO (?tela=cliente) — VOTAÇÃO + FILA + RANKING
+# TELA 4: CELULAR DO CONVIDADO (?tela=cliente) — VOTAÇÃO + BUSCA YT + RANKING
 # ==============================================================================
 if tela_ativa == "cliente":
     if cfg.get("logo_url"):
-        st.image(cfg["logo_url"], width=160)
-    st.markdown(f"<h1 style='text-align:center; margin-bottom:0;'>🎤 {cfg['nome_evento']}</h1>", unsafe_allow_html=True)
-    st.markdown(f"<p style='text-align:center; opacity:0.85;'>{cfg['subtitulo']}</p>", unsafe_allow_html=True)
+        col_l1, col_l2, col_l3 = st.columns([1, 1.2, 1])
+        with col_l2:
+            st.image(cfg["logo_url"], use_container_width=True)
+
+    st.markdown(f"<h1 style='text-align:center; margin-bottom:0; font-size:24px;'>🎤 {cfg['nome_evento']}</h1>", unsafe_allow_html=True)
+    st.markdown(f"<p style='text-align:center; opacity:0.85; font-size:14px;'>{cfg['subtitulo']}</p>", unsafe_allow_html=True)
 
     cantando = [i for i in fila if i["status"] == "cantando"]
     aguardando = [i for i in fila if i["status"] == "aguardando"]
     top5 = obter_top_5_ranking(fila)
 
-    # --- BLOCO DE VOTAÇÃO AO VIVO ---
     if cantando:
         atual = cantando[0]
         nota_at = float(atual.get("nota_media") or 0.0)
@@ -228,7 +263,7 @@ if tela_ativa == "cliente":
         <div class="card-karaoke" style="text-align:center;">
             <span class="badge-palco">🔥 NO PALCO AGORA — DÊ SUA NOTA!</span>
             <h2 style="margin:4px 0;">{atual['cantor']}</h2>
-            <p style="margin:0; font-size:15px;">🎵 {atual['musica']} {('— ' + atual['artista']) if atual['artista'] else ''}</p>
+            <p style="margin:0; font-size:15px;">🎵 {atual['musica']}</p>
             <p style="margin-top:8px; font-size:18px; font-weight:bold;">⭐ Média Atual: {nota_at:.2f} / 5.0 ({votos_at} votos)</p>
         </div>
         """, unsafe_allow_html=True)
@@ -250,20 +285,50 @@ if tela_ativa == "cliente":
         if not cfg.get("pedidos_abertos", True):
             st.warning("⏸️ Os pedidos de novas músicas estão pausados no momento.")
         else:
-            with st.form("form_pedido_cliente", clear_on_submit=True):
-                c_nome = st.text_input("Seu Nome ou Nome da Dupla *", placeholder="Ex: João & Maria")
-                c_musica = st.text_input("Nome da Música *", placeholder="Ex: Evidências")
-                c_artista = st.text_input("Cantor / Banda", placeholder="Ex: Chitãozinho & Xororó")
-                c_link = st.text_input("Link do YouTube Karaokê (Opcional)", placeholder="Cole aqui se já tiver o link...")
+            c_nome = st.text_input("1. Seu Nome ou Nome da Dupla *", placeholder="Ex: Carlos & Ana", key="cli_nome_inp")
+            col_b1, col_b2 = st.columns([3, 1])
+            with col_b1:
+                termo_busca = st.text_input("2. Digite a música ou cantor *", placeholder="Ex: Evidências Chitãozinho", key="cli_busca_yt")
+            with col_b2:
+                st.markdown("<br>", unsafe_allow_html=True)
+                btn_buscar_yt = st.button("🔎 Buscar", use_container_width=True)
 
-                if st.form_submit_button("🚀 ENTRAR NA FILA", use_container_width=True):
-                    if not c_nome.strip() or not c_musica.strip():
-                        st.error("Preencha seu nome e o nome da música!")
-                    else:
-                        adicionar_na_fila_db(c_nome, c_musica, c_artista, c_link)
-                        st.success(f"✅ **{c_nome}**, você entrou na fila na posição **#{len(aguardando) + 1}**!")
-                        time.sleep(1.2)
-                        st.rerun()
+            if btn_buscar_yt and termo_busca.strip():
+                with st.spinner("Buscando versões karaokê no YouTube..."):
+                    try:
+                        busca = VideosSearch(f"{termo_busca.strip()} karaoke", limit=5)
+                        st.session_state["resultados_yt"] = busca.result().get("result", [])
+                    except Exception as e:
+                        st.error(f"Não foi possível buscar agora: {e}")
+
+            resultados = st.session_state.get("resultados_yt", [])
+            if resultados:
+                st.markdown("**3. Toque na versão que deseja cantar:**")
+                for idx_v, vid in enumerate(resultados):
+                    v_titulo = vid.get("title", "Música Karaokê")
+                    v_link = vid.get("link", "")
+                    v_duracao = vid.get("duration", "")
+                    v_thumbs = vid.get("thumbnails", [])
+                    v_thumb_url = v_thumbs[0]["url"] if v_thumbs else ""
+
+                    with st.container():
+                        vc1, vc2 = st.columns([1.2, 2.5])
+                        with vc1:
+                            if v_thumb_url:
+                                st.image(v_thumb_url, use_container_width=True)
+                        with vc2:
+                            st.markdown(f"**{v_titulo}**")
+                            st.caption(f"⏱️ Duração: {v_duracao}")
+                            if st.button("✅ ESCOLHER ESTA MÚSICA", key=f"sel_vid_{idx_v}", use_container_width=True):
+                                if not c_nome.strip():
+                                    st.error("⚠️ Digite seu nome ou nome da dupla lá em cima antes de escolher!")
+                                else:
+                                    adicionar_na_fila_db(c_nome.strip(), v_titulo, "", v_link)
+                                    st.session_state["resultados_yt"] = []
+                                    st.success(f"🎤 Show, **{c_nome}**! Música adicionada na posição **#{len(aguardando) + 1}**!")
+                                    time.sleep(1.2)
+                                    st.rerun()
+                    st.markdown("---")
 
     with tab_c_fila:
         if not aguardando:
@@ -273,7 +338,7 @@ if tela_ativa == "cliente":
                 st.markdown(f"""
                 <div class="card-karaoke" style="padding:10px 14px;">
                     <b>#{idx} • {item['cantor']}</b><br/>
-                    <span style="opacity:0.85;">🎵 {item['musica']} {('(' + item['artista'] + ')') if item['artista'] else ''}</span>
+                    <span style="opacity:0.85;">🎵 {item['musica']}</span>
                 </div>
                 """, unsafe_allow_html=True)
 
@@ -327,7 +392,7 @@ elif tela_ativa == "letra":
             st.markdown(f"""
             <div class="card-karaoke" style="text-align:center; padding:120px 20px;">
                 <h1 style="font-size:56px;">🎤 {atual['cantor']}</h1>
-                <h2>🎵 {atual['musica']} {('— ' + atual['artista']) if atual['artista'] else ''}</h2>
+                <h2>🎵 {atual['musica']}</h2>
                 <p style="font-size:20px; opacity:0.8;">Aguardando operador carregar o vídeo da letra...</p>
             </div>
             """, unsafe_allow_html=True)
@@ -354,7 +419,7 @@ elif tela_ativa == "projecao":
     url_base = cfg.get("url_base_app", "").strip().rstrip("/")
     link_cliente = f"{url_base}/?tela=cliente" if url_base else ""
 
-    col_p_esq, col_p_centro, col_p_dir = st.columns([1.1, 2.0, 1.1])
+    col_p_esq, col_p_centro, col_p_dir = st.columns([1.05, 2.1, 1.05])
 
     with col_p_esq:
         if cfg.get("logo_url"):
@@ -373,7 +438,7 @@ elif tela_ativa == "projecao":
                 <span class="badge-palco" style="font-size:16px;">🔴 AO VIVO NO PALCO</span>
                 <h1 style="font-size:44px; margin:8px 0;">{atual['cantor']}</h1>
                 <h3 style="margin:4px 0;">🎵 {atual['musica']}</h3>
-                <div style="margin-top:16px; padding:12px; border-radius:12px; background:rgba(0,0,0,0.4);">
+                <div style="margin-top:16px; padding:12px; border-radius:12px; background:rgba(0,0,0,0.45);">
                     <span style="font-size:34px; font-weight:900;">⭐ {nota_at:.2f} / 5.0</span><br/>
                     <span style="font-size:15px; opacity:0.85;">({votos_at} votos do público — Vote pelo QR Code!)</span>
                 </div>
@@ -431,7 +496,7 @@ else:
     tab_palco, tab_rank, tab_visual, tab_telas = st.tabs([
         "🎤 Controle de Palco & Fila",
         "🏆 Ranking Top 5 & Votos",
-        "🎨 Identidade Visual",
+        "🎨 Identidade Visual & Moldura",
         "📺 Links das 4 Telas & QR Code"
     ])
 
@@ -471,7 +536,7 @@ else:
             st.markdown(f"""
             <div class="card-karaoke">
                 <span class="badge-palco">🔴 NO PALCO AGORA</span>
-                <h2 style="margin:4px 0;">{atual['cantor']} — 🎵 {atual['musica']} ({atual['artista']})</h2>
+                <h2 style="margin:4px 0;">{atual['cantor']} — 🎵 {atual['musica']}</h2>
                 <p style="margin:0;">⭐ Nota ao vivo: <b>{float(atual.get('nota_media') or 0.0):.2f}</b> ({atual.get('total_votos') or 0} votos)</p>
             </div>
             """, unsafe_allow_html=True)
@@ -486,7 +551,7 @@ else:
                     st.success("Vídeo enviado para a Tela 2 (TV de Retorno)!")
                     st.rerun()
 
-            q_yt = urllib.parse.quote(f"{atual['musica']} {atual['artista']} karaoke")
+            q_yt = urllib.parse.quote(f"{atual['musica']} karaoke")
             st.markdown(f"🔎 [Buscar '{atual['musica']} karaoke' no YouTube para copiar o link](https://www.youtube.com/results?search_query={q_yt})")
 
         st.markdown(f"### 📋 Fila de Espera ({len(aguardando)})")
@@ -496,9 +561,9 @@ else:
             for idx, item in enumerate(aguardando, start=1):
                 c1, c2, c3, c4 = st.columns([3, 2, 1, 1])
                 with c1:
-                    st.markdown(f"**#{idx} — {item['cantor']}** | 🎵 *{item['musica']}* ({item['artista']})")
+                    st.markdown(f"**#{idx} — {item['cantor']}** | 🎵 *{item['musica']}*")
                 with c2:
-                    q_it = urllib.parse.quote(f"{item['musica']} {item['artista']} karaoke")
+                    q_it = urllib.parse.quote(f"{item['musica']} karaoke")
                     st_yt = "✅ Link OK" if item.get("youtube_url") else "⚠️ Sem link"
                     st.markdown(f"{st_yt} • [Buscar YT](https://www.youtube.com/results?search_query={q_it})")
                 with c3:
@@ -531,12 +596,11 @@ else:
         if not top5:
             st.info("Nenhuma apresentação avaliada ainda.")
         else:
-            df_r = pd.DataFrame(top5)[["cantor", "musica", "artista", "nota_media", "total_votos"]]
+            df_r = pd.DataFrame(top5)[["cantor", "musica", "nota_media", "total_votos"]]
             df_r.index = ["🥇 1º Lugar", "🥈 2º Lugar", "🥉 3º Lugar", "4º Lugar", "5º Lugar"][:len(df_r)]
             st.dataframe(df_r.rename(columns={
                 "cantor": "Cantor / Dupla",
                 "musica": "Música",
-                "artista": "Artista",
                 "nota_media": "Média (1 a 5)",
                 "total_votos": "Total de Votos"
             }), use_container_width=True)
@@ -548,28 +612,50 @@ else:
                 st.rerun()
 
     with tab_visual:
-        st.subheader("🎨 Identidade Visual do Evento")
+        st.subheader("🎨 Personalização Multi-Eventos (Cores, Logo e Moldura)")
+        st.markdown("Troque facilmente a identidade visual a cada evento: suba a **Logo** e a **Moldura 16:9** do cliente e ajuste as cores.")
+
         with st.form("form_id_visual"):
             v1, v2 = st.columns(2)
             with v1:
-                v_nome = st.text_input("Nome do Evento", value=cfg.get("nome_evento", "KARAOKÊ SHOW"))
+                v_nome = st.text_input("Nome do Evento", value=cfg.get("nome_evento", "CHAMPIONS LEAGUE EXPERIENCE BRASIL"))
                 v_sub = st.text_input("Frase de Chamada", value=cfg.get("subtitulo", ""))
-                v_logo = st.text_input("URL da Logo PNG/JPG", value=cfg.get("logo_url", ""))
                 v_url = st.text_input("URL Base deste App no Streamlit Cloud", value=cfg.get("url_base_app", ""), placeholder="https://seu-karaoke.streamlit.app")
+
+                st.markdown("#### 🖼️ Upload da Logo e Moldura do Evento")
+                up_logo = st.file_uploader("Enviar Nova Logo (PNG/JPG)", type=["png", "jpg", "jpeg"], key="up_logo_ev")
+                up_moldura = st.file_uploader("Enviar Nova Moldura 16:9 (PNG/JPG)", type=["png", "jpg", "jpeg"], key="up_mold_ev")
+
+                col_rm1, col_rm2 = st.columns(2)
+                with col_rm1:
+                    remover_logo = st.checkbox("Remover Logo atual")
+                with col_rm2:
+                    remover_moldura = st.checkbox("Remover Moldura atual")
+
             with v2:
+                st.markdown("#### 🎨 Paleta de Cores")
                 cp1, cp2 = st.columns(2)
                 with cp1:
-                    c_bg = st.color_picker("Fundo Principal", value=cfg.get("cor_fundo", "#0D0B14"))
-                    c_dt = st.color_picker("Destaque / Botões", value=cfg.get("cor_destaque", "#00F5D4"))
+                    c_bg = st.color_picker("Fundo Principal", value=cfg.get("cor_fundo", "#07133B"))
+                    c_dt = st.color_picker("Destaque / Botões", value=cfg.get("cor_destaque", "#00E5FF"))
                 with cp2:
-                    c_sc = st.color_picker("Cards / Caixas", value=cfg.get("cor_secundaria", "#1E192B"))
+                    c_sc = st.color_picker("Cards / Caixas", value=cfg.get("cor_secundaria", "#0D256E"))
                     c_tx = st.color_picker("Textos", value=cfg.get("cor_texto", "#FFFFFF"))
 
-            if st.form_submit_button("💾 Salvar Identidade Visual", use_container_width=True):
+                if cfg.get("logo_url"):
+                    st.image(cfg["logo_url"], caption="Logo Atual Ativa", width=150)
+                if cfg.get("moldura_url"):
+                    st.image(cfg["moldura_url"], caption="Moldura 16:9 Atual Ativa", width=260)
+
+            if st.form_submit_button("💾 Aplicar Identidade Visual do Evento", use_container_width=True):
+                logo_final = "" if remover_logo else (arquivo_para_data_url(up_logo, max_width=600) if up_logo else cfg.get("logo_url", ""))
+                moldura_final = "" if remover_moldura else (arquivo_para_data_url(up_moldura, max_width=1920) if up_moldura else cfg.get("moldura_url", ""))
+
                 salvar_config_db({
                     "nome_evento": v_nome.strip(),
                     "subtitulo": v_sub.strip(),
-                    "logo_url": v_logo.strip(),
+                    "logo_url": logo_final,
+                    "moldura_url": moldura_final,
                     "url_base_app": v_url.strip().rstrip("/"),
                     "cor_fundo": c_bg,
                     "cor_secundaria": c_sc,
@@ -578,14 +664,14 @@ else:
                     "pedidos_abertos": cfg.get("pedidos_abertos", True),
                     "votacao_aberta": cfg.get("votacao_aberta", True)
                 })
-                st.success("Identidade visual atualizada!")
+                st.success("✅ Identidade visual, logo e moldura atualizadas em todas as telas!")
                 st.rerun()
 
     with tab_telas:
         st.subheader("📺 Distribuição das Telas & QR Code")
         url_app = cfg.get("url_base_app", "").strip().rstrip("/")
         if not url_app:
-            st.warning("⚠️ Informe a **URL Base deste App** na aba **🎨 Identidade Visual** para gerar os links e o QR Code.")
+            st.warning("⚠️ Informe a **URL Base deste App** na aba **🎨 Identidade Visual & Moldura** para gerar os links e o QR Code.")
         else:
             q1, q2 = st.columns([1, 2.2])
             with q1:
@@ -595,5 +681,5 @@ else:
             with q2:
                 st.text_input("📱 Tela 4 — Celular dos Convidados (QR Code):", value=f"{url_app}/?tela=cliente")
                 st.text_input("📺 Tela 2 — TV de Retorno da Letra (F11):", value=f"{url_app}/?tela=letra")
-                st.text_input("🎥 Tela 3 — Projeção / OBS (Fundo do Evento):", value=f"{url_app}/?tela=projecao")
+                st.text_input("🎥 Tela 3 — Projeção / OBS (Com Moldura do Evento):", value=f"{url_app}/?tela=projecao")
                 st.text_input("🟩 Tela 3 — Projeção / OBS (Fundo Verde Chroma Key):", value=f"{url_app}/?tela=projecao&chroma=1")
