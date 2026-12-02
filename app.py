@@ -1,0 +1,599 @@
+import streamlit as st
+import pandas as pd
+import qrcode
+import io
+import re
+import time
+import uuid
+import urllib.parse
+from supabase import create_client, Client
+
+# --- CONFIGURAÇÃO DA PÁGINA ---
+st.set_page_config(
+    page_title="Karaokê Show - Palco, Votação & Ranking",
+    page_icon="🎤",
+    layout="wide",
+    initial_sidebar_state="collapsed"
+)
+
+# --- CONEXÃO SUPABASE ---
+@st.cache_resource
+def init_supabase() -> Client:
+    url = st.secrets["SUPABASE_URL"].strip().rstrip("/")
+    key = st.secrets["SUPABASE_KEY"].strip()
+    return create_client(url, key)
+
+try:
+    supabase = init_supabase()
+except Exception:
+    st.error("⚠️ Configure `SUPABASE_URL` e `SUPABASE_KEY` nos Secrets do Streamlit Cloud.")
+    st.stop()
+
+# Token único por sessão do navegador para evitar votos duplicados
+if "device_token" not in st.session_state:
+    st.session_state["device_token"] = str(uuid.uuid4())
+
+# --- FUNÇÕES DE BANCO DE DADOS ---
+def carregar_config():
+    try:
+        res = supabase.table("karaoke_config").select("*").eq("id", 1).execute()
+        if res.data:
+            return res.data[0]
+    except Exception:
+        pass
+    return {
+        "id": 1,
+        "nome_evento": "KARAOKÊ SHOW",
+        "subtitulo": "Escaneie o QR Code, entre na fila e vote nos cantores!",
+        "cor_fundo": "#0D0B14",
+        "cor_secundaria": "#1E192B",
+        "cor_destaque": "#00F5D4",
+        "cor_texto": "#FFFFFF",
+        "logo_url": "",
+        "pedidos_abertos": True,
+        "votacao_aberta": True,
+        "url_base_app": ""
+    }
+
+def salvar_config_db(dados):
+    supabase.table("karaoke_config").upsert({"id": 1, **dados}).execute()
+
+def carregar_fila():
+    try:
+        res = supabase.table("karaoke_fila").select("*").order("id", desc=False).execute()
+        return res.data or []
+    except Exception:
+        return []
+
+def adicionar_na_fila_db(cantor, musica, artista, youtube_url):
+    payload = {
+        "cantor": str(cantor).strip(),
+        "musica": str(musica).strip(),
+        "artista": str(artista).strip(),
+        "youtube_url": str(youtube_url).strip(),
+        "status": "aguardando",
+        "nota_media": 0.0,
+        "total_votos": 0
+    }
+    supabase.table("karaoke_fila").insert(payload).execute()
+
+def registrar_voto_db(apresentacao_id, device_token, nota):
+    # Salva ou atualiza o voto deste aparelho para a apresentação atual
+    supabase.table("karaoke_votos").upsert(
+        {
+            "apresentacao_id": int(apresentacao_id),
+            "device_token": str(device_token),
+            "nota": int(nota)
+        },
+        on_conflict="apresentacao_id,device_token"
+    ).execute()
+
+    # Recalcula a média e o total de votos da apresentação
+    res_votos = supabase.table("karaoke_votos").select("nota").eq("apresentacao_id", int(apresentacao_id)).execute()
+    lista_notas = [v["nota"] for v in (res_votos.data or [])]
+    qtd = len(lista_notas)
+    media = round(sum(lista_notas) / qtd, 2) if qtd > 0 else 0.0
+
+    supabase.table("karaoke_fila").update({
+        "nota_media": media,
+        "total_votos": qtd
+    }).eq("id", int(apresentacao_id)).execute()
+    return media, qtd
+
+def atualizar_status_item_db(item_id, novo_status):
+    supabase.table("karaoke_fila").update({"status": novo_status}).eq("id", item_id).execute()
+
+def chamar_proximo_cantor_db(fila_atual):
+    for item in fila_atual:
+        if item["status"] == "cantando":
+            atualizar_status_item_db(item["id"], "concluido")
+    aguardando = [i for i in fila_atual if i["status"] == "aguardando"]
+    if aguardando:
+        atualizar_status_item_db(aguardando[0]["id"], "cantando")
+        return aguardando[0]
+    return None
+
+def limpar_evento_db():
+    supabase.table("karaoke_votos").delete().neq("id", 0).execute()
+    supabase.table("karaoke_fila").delete().neq("id", 0).execute()
+
+def obter_top_5_ranking(fila_atual):
+    # Considera apresentações concluídas ou no palco que já receberam pelo menos 1 voto
+    avaliados = [
+        i for i in fila_atual
+        if i["status"] in ("concluido", "cantando") and (i.get("total_votos") or 0) > 0
+    ]
+    # Ordena por maior nota média e desempata por maior quantidade de votos
+    avaliados.sort(key=lambda x: (float(x.get("nota_media") or 0.0), int(x.get("total_votos") or 0)), reverse=True)
+    return avaliados[:5]
+
+# --- UTILITÁRIOS ---
+def gerar_qr_code_bytes(link):
+    qr = qrcode.QRCode(version=1, box_size=10, border=2)
+    qr.add_data(link)
+    qr.make(fit=True)
+    img = qr.make_image(fill_color="black", back_color="white")
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    buf.seek(0)
+    return buf
+
+def extrair_youtube_id(url):
+    if not url:
+        return None
+    padrao = r"(?:v=|\/|youtu\.be\/|embed\/)([0-9A-Za-z_-]{11})"
+    match = re.search(padrao, url)
+    return match.group(1) if match else None
+
+# --- CARREGAR DADOS E ROTA ---
+cfg = carregar_config()
+fila = carregar_fila()
+
+query_params = st.query_params
+tela_ativa = query_params.get("tela", "admin").lower()
+chroma_mode = query_params.get("chroma", "0") == "1"
+
+cor_fundo = "#00FF00" if (tela_ativa == "projecao" and chroma_mode) else (cfg.get("cor_fundo") or "#0D0B14")
+cor_sec = cfg.get("cor_secundaria") or "#1E192B"
+cor_dest = cfg.get("cor_destaque") or "#00F5D4"
+cor_txt = cfg.get("cor_texto") or "#FFFFFF"
+
+st.markdown(f"""
+    <style>
+    .stApp {{
+        background-color: {cor_fundo};
+        color: {cor_txt};
+    }}
+    .card-karaoke {{
+        background-color: {cor_sec};
+        border: 2px solid {cor_dest};
+        border-radius: 14px;
+        padding: 16px;
+        margin-bottom: 12px;
+        box-shadow: 0 4px 16px rgba(0,0,0,0.45);
+    }}
+    .badge-palco {{
+        background-color: {cor_dest};
+        color: #000000;
+        font-weight: 900;
+        padding: 4px 12px;
+        border-radius: 20px;
+        font-size: 13px;
+        display: inline-block;
+        margin-bottom: 6px;
+    }}
+    input, textarea, select {{
+        background-color: {cor_sec} !important;
+        color: {cor_txt} !important;
+        border: 1px solid {cor_dest} !important;
+        border-radius: 8px !important;
+    }}
+    .stButton>button {{
+        background-color: {cor_dest} !important;
+        color: #000000 !important;
+        font-weight: 900 !important;
+        border-radius: 10px !important;
+        border: none !important;
+        padding: 0.65rem 1.2rem !important;
+    }}
+    h1, h2, h3 {{
+        color: {cor_dest} !important;
+    }}
+    p, label, span, div {{
+        color: {cor_txt};
+    }}
+    </style>
+""", unsafe_allow_html=True)
+
+# ==============================================================================
+# TELA 4: CELULAR DO CONVIDADO (?tela=cliente) — VOTAÇÃO + FILA + RANKING
+# ==============================================================================
+if tela_ativa == "cliente":
+    if cfg.get("logo_url"):
+        st.image(cfg["logo_url"], width=160)
+    st.markdown(f"<h1 style='text-align:center; margin-bottom:0;'>🎤 {cfg['nome_evento']}</h1>", unsafe_allow_html=True)
+    st.markdown(f"<p style='text-align:center; opacity:0.85;'>{cfg['subtitulo']}</p>", unsafe_allow_html=True)
+
+    cantando = [i for i in fila if i["status"] == "cantando"]
+    aguardando = [i for i in fila if i["status"] == "aguardando"]
+    top5 = obter_top_5_ranking(fila)
+
+    # --- BLOCO DE VOTAÇÃO AO VIVO ---
+    if cantando:
+        atual = cantando[0]
+        nota_at = float(atual.get("nota_media") or 0.0)
+        votos_at = int(atual.get("total_votos") or 0)
+
+        st.markdown(f"""
+        <div class="card-karaoke" style="text-align:center;">
+            <span class="badge-palco">🔥 NO PALCO AGORA — DÊ SUA NOTA!</span>
+            <h2 style="margin:4px 0;">{atual['cantor']}</h2>
+            <p style="margin:0; font-size:15px;">🎵 {atual['musica']} {('— ' + atual['artista']) if atual['artista'] else ''}</p>
+            <p style="margin-top:8px; font-size:18px; font-weight:bold;">⭐ Média Atual: {nota_at:.2f} / 5.0 ({votos_at} votos)</p>
+        </div>
+        """, unsafe_allow_html=True)
+
+        if cfg.get("votacao_aberta", True):
+            st.markdown("<p style='text-align:center; font-weight:bold;'>Toque na nota para votar nesta apresentação:</p>", unsafe_allow_html=True)
+            v_cols = st.columns(5)
+            for n in range(1, 6):
+                with v_cols[n - 1]:
+                    if st.button(f"{n} ⭐", key=f"voto_{atual['id']}_{n}", use_container_width=True):
+                        nova_m, novo_q = registrar_voto_db(atual["id"], st.session_state["device_token"], n)
+                        st.success(f"Voto {n}⭐ computado! Média: {nova_m:.2f}")
+                        time.sleep(0.8)
+                        st.rerun()
+
+    tab_c_pedir, tab_c_fila, tab_c_rank = st.tabs(["🎶 Cantar", f"📋 Fila ({len(aguardando)})", "🏆 Top 5"])
+
+    with tab_c_pedir:
+        if not cfg.get("pedidos_abertos", True):
+            st.warning("⏸️ Os pedidos de novas músicas estão pausados no momento.")
+        else:
+            with st.form("form_pedido_cliente", clear_on_submit=True):
+                c_nome = st.text_input("Seu Nome ou Nome da Dupla *", placeholder="Ex: João & Maria")
+                c_musica = st.text_input("Nome da Música *", placeholder="Ex: Evidências")
+                c_artista = st.text_input("Cantor / Banda", placeholder="Ex: Chitãozinho & Xororó")
+                c_link = st.text_input("Link do YouTube Karaokê (Opcional)", placeholder="Cole aqui se já tiver o link...")
+
+                if st.form_submit_button("🚀 ENTRAR NA FILA", use_container_width=True):
+                    if not c_nome.strip() or not c_musica.strip():
+                        st.error("Preencha seu nome e o nome da música!")
+                    else:
+                        adicionar_na_fila_db(c_nome, c_musica, c_artista, c_link)
+                        st.success(f"✅ **{c_nome}**, você entrou na fila na posição **#{len(aguardando) + 1}**!")
+                        time.sleep(1.2)
+                        st.rerun()
+
+    with tab_c_fila:
+        if not aguardando:
+            st.info("A fila está livre! Cadastre sua música na aba 'Cantar'.")
+        else:
+            for idx, item in enumerate(aguardando, start=1):
+                st.markdown(f"""
+                <div class="card-karaoke" style="padding:10px 14px;">
+                    <b>#{idx} • {item['cantor']}</b><br/>
+                    <span style="opacity:0.85;">🎵 {item['musica']} {('(' + item['artista'] + ')') if item['artista'] else ''}</span>
+                </div>
+                """, unsafe_allow_html=True)
+
+    with tab_c_rank:
+        if not top5:
+            st.info("Ainda não há apresentações votadas no ranking.")
+        else:
+            medalhas = ["🥇", "🥈", "🥉", "4º", "5º"]
+            for idx, r in enumerate(top5):
+                st.markdown(f"""
+                <div class="card-karaoke" style="padding:12px 16px;">
+                    <b style="font-size:18px;">{medalhas[idx]} {r['cantor']} — ⭐ {float(r['nota_media']):.2f}</b><br/>
+                    <span style="opacity:0.85;">🎵 {r['musica']} ({r['total_votos']} votos)</span>
+                </div>
+                """, unsafe_allow_html=True)
+
+    if st.button("🔄 Atualizar Tela", use_container_width=True):
+        st.rerun()
+
+# ==============================================================================
+# TELA 2: TV DE RETORNO DO CANTOR (?tela=letra) — LETRA EM TELA CHEIA
+# ==============================================================================
+elif tela_ativa == "letra":
+    cantando = [i for i in fila if i["status"] == "cantando"]
+    aguardando = [i for i in fila if i["status"] == "aguardando"]
+
+    if cantando:
+        atual = cantando[0]
+        prox_txt = f" | ⏭️ Próximo: {aguardando[0]['cantor']}" if aguardando else ""
+        st.markdown(f"""
+        <div class="card-karaoke" style="padding:10px 18px; display:flex; justify-content:space-between; align-items:center;">
+            <div>
+                <span class="badge-palco">🎤 NO PALCO</span>
+                <span style="font-size:24px; font-weight:900; margin-left:10px;">{atual['cantor']}</span>
+                <span style="font-size:18px; opacity:0.9; margin-left:10px;">— 🎵 {atual['musica']}</span>
+            </div>
+            <div style="font-size:15px; font-weight:bold;">{prox_txt}</div>
+        </div>
+        """, unsafe_allow_html=True)
+
+        yt_id = extrair_youtube_id(atual.get("youtube_url", ""))
+        if yt_id:
+            st.markdown(f"""
+            <iframe width="100%" height="620"
+                src="https://www.youtube.com/embed/{yt_id}?autoplay=1&rel=0"
+                frameborder="0" allow="autoplay; encrypted-media" allowfullscreen
+                style="border-radius:12px; border: 2px solid {cor_dest};">
+            </iframe>
+            """, unsafe_allow_html=True)
+        else:
+            st.markdown(f"""
+            <div class="card-karaoke" style="text-align:center; padding:120px 20px;">
+                <h1 style="font-size:56px;">🎤 {atual['cantor']}</h1>
+                <h2>🎵 {atual['musica']} {('— ' + atual['artista']) if atual['artista'] else ''}</h2>
+                <p style="font-size:20px; opacity:0.8;">Aguardando operador carregar o vídeo da letra...</p>
+            </div>
+            """, unsafe_allow_html=True)
+            time.sleep(5)
+            st.rerun()
+    else:
+        st.markdown(f"""
+        <div class="card-karaoke" style="text-align:center; padding:140px 20px;">
+            <h1 style="font-size:58px;">🎤 {cfg['nome_evento']}</h1>
+            <h2 style="opacity:0.9;">{cfg['subtitulo']}</h2>
+            <p style="font-size:22px; margin-top:24px;">Aguardando próximo cantor subir ao palco...</p>
+        </div>
+        """, unsafe_allow_html=True)
+        time.sleep(6)
+        st.rerun()
+
+# ==============================================================================
+# TELA 3: PROJEÇÃO / OBS STUDIO (?tela=projecao) — QR CODE + NOTA AO VIVO + TOP 5
+# ==============================================================================
+elif tela_ativa == "projecao":
+    cantando = [i for i in fila if i["status"] == "cantando"]
+    aguardando = [i for i in fila if i["status"] == "aguardando"]
+    top5 = obter_top_5_ranking(fila)
+    url_base = cfg.get("url_base_app", "").strip().rstrip("/")
+    link_cliente = f"{url_base}/?tela=cliente" if url_base else ""
+
+    col_p_esq, col_p_centro, col_p_dir = st.columns([1.1, 2.0, 1.1])
+
+    with col_p_esq:
+        if cfg.get("logo_url"):
+            st.image(cfg["logo_url"], use_container_width=True)
+        if link_cliente:
+            qr_bytes = gerar_qr_code_bytes(link_cliente)
+            st.image(qr_bytes, caption="📱 ESCANEIE PARA CANTAR E VOTAR", use_container_width=True)
+
+    with col_p_centro:
+        if cantando:
+            atual = cantando[0]
+            nota_at = float(atual.get("nota_media") or 0.0)
+            votos_at = int(atual.get("total_votos") or 0)
+            st.markdown(f"""
+            <div class="card-karaoke" style="text-align:center; padding:22px;">
+                <span class="badge-palco" style="font-size:16px;">🔴 AO VIVO NO PALCO</span>
+                <h1 style="font-size:44px; margin:8px 0;">{atual['cantor']}</h1>
+                <h3 style="margin:4px 0;">🎵 {atual['musica']}</h3>
+                <div style="margin-top:16px; padding:12px; border-radius:12px; background:rgba(0,0,0,0.4);">
+                    <span style="font-size:34px; font-weight:900;">⭐ {nota_at:.2f} / 5.0</span><br/>
+                    <span style="font-size:15px; opacity:0.85;">({votos_at} votos do público — Vote pelo QR Code!)</span>
+                </div>
+            </div>
+            """, unsafe_allow_html=True)
+        else:
+            st.markdown(f"""
+            <div class="card-karaoke" style="text-align:center; padding:40px 20px;">
+                <h1 style="font-size:46px;">🎤 {cfg['nome_evento']}</h1>
+                <p style="font-size:20px;">{cfg['subtitulo']}</p>
+            </div>
+            """, unsafe_allow_html=True)
+
+        if aguardando:
+            st.markdown(f"""
+            <div class="card-karaoke" style="padding:12px 18px; text-align:center;">
+                <span class="badge-palco">🔔 PREPARE-SE (PRÓXIMO DA FILA)</span>
+                <h3 style="margin:4px 0;">{aguardando[0]['cantor']} — 🎵 {aguardando[0]['musica']}</h3>
+            </div>
+            """, unsafe_allow_html=True)
+
+    with col_p_dir:
+        st.markdown(f"""
+        <div class="card-karaoke" style="padding:14px;">
+            <h3 style="text-align:center; margin-top:0;">🏆 TOP 5 DO EVENTO</h3>
+        """, unsafe_allow_html=True)
+        if not top5:
+            st.markdown("<p style='text-align:center; opacity:0.8;'>Aguardando primeiras notas...</p></div>", unsafe_allow_html=True)
+        else:
+            medalhas = ["🥇", "🥈", "🥉", "4º", "5º"]
+            html_rank = ""
+            for idx, r in enumerate(top5):
+                html_rank += f"""
+                <div style="padding:8px 0; border-bottom:1px solid rgba(255,255,255,0.15);">
+                    <b style="font-size:17px;">{medalhas[idx]} {r['cantor']}</b><br/>
+                    <span style="font-size:14px;">⭐ <b>{float(r['nota_media']):.2f}</b> ({r['total_votos']} votos)</span>
+                </div>
+                """
+            st.markdown(html_rank + "</div>", unsafe_allow_html=True)
+
+    time.sleep(5)
+    st.rerun()
+
+# ==============================================================================
+# TELA 1: PAINEL DO OPERADOR / ADMIN (NOTEBOOK)
+# ==============================================================================
+else:
+    col_hdr1, col_hdr2 = st.columns([3, 1])
+    with col_hdr1:
+        st.title(f"🎛️ Painel Admin Karaokê — {cfg['nome_evento']}")
+    with col_hdr2:
+        if st.button("🔄 Atualizar Painel", use_container_width=True):
+            st.rerun()
+
+    tab_palco, tab_rank, tab_visual, tab_telas = st.tabs([
+        "🎤 Controle de Palco & Fila",
+        "🏆 Ranking Top 5 & Votos",
+        "🎨 Identidade Visual",
+        "📺 Links das 4 Telas & QR Code"
+    ])
+
+    with tab_palco:
+        cantando = [i for i in fila if i["status"] == "cantando"]
+        aguardando = [i for i in fila if i["status"] == "aguardando"]
+
+        b1, b2, b3, b4 = st.columns(4)
+        with b1:
+            if st.button("⏭️ CHAMAR PRÓXIMO", use_container_width=True):
+                prox = chamar_proximo_cantor_db(fila)
+                if prox:
+                    st.success(f"No palco: {prox['cantor']}")
+                else:
+                    st.info("Fila encerrada.")
+                time.sleep(0.6)
+                st.rerun()
+        with b2:
+            if cantando and st.button("⏹️ Finalizar Atual", use_container_width=True):
+                atualizar_status_item_db(cantando[0]["id"], "concluido")
+                st.rerun()
+        with b3:
+            ped_ab = cfg.get("pedidos_abertos", True)
+            if st.button("⏸️ Pausar Fila QR" if ped_ab else "▶️ Abrir Fila QR", use_container_width=True):
+                salvar_config_db({**cfg, "pedidos_abertos": not ped_ab})
+                st.rerun()
+        with b4:
+            vot_ab = cfg.get("votacao_aberta", True)
+            if st.button("🔒 Travar Votos" if vot_ab else "🔓 Liberar Votos", use_container_width=True):
+                salvar_config_db({**cfg, "votacao_aberta": not vot_ab})
+                st.rerun()
+
+        st.markdown("---")
+
+        if cantando:
+            atual = cantando[0]
+            st.markdown(f"""
+            <div class="card-karaoke">
+                <span class="badge-palco">🔴 NO PALCO AGORA</span>
+                <h2 style="margin:4px 0;">{atual['cantor']} — 🎵 {atual['musica']} ({atual['artista']})</h2>
+                <p style="margin:0;">⭐ Nota ao vivo: <b>{float(atual.get('nota_media') or 0.0):.2f}</b> ({atual.get('total_votos') or 0} votos)</p>
+            </div>
+            """, unsafe_allow_html=True)
+
+            lk1, lk2 = st.columns([3, 1])
+            with lk1:
+                novo_yt = st.text_input("Link do YouTube Karaokê para a TV de Retorno:", value=atual.get("youtube_url", ""), key=f"yt_{atual['id']}")
+            with lk2:
+                st.markdown("<br>", unsafe_allow_html=True)
+                if st.button("📺 Enviar Vídeo p/ TV", use_container_width=True):
+                    supabase.table("karaoke_fila").update({"youtube_url": novo_yt.strip()}).eq("id", atual["id"]).execute()
+                    st.success("Vídeo enviado para a Tela 2 (TV de Retorno)!")
+                    st.rerun()
+
+            q_yt = urllib.parse.quote(f"{atual['musica']} {atual['artista']} karaoke")
+            st.markdown(f"🔎 [Buscar '{atual['musica']} karaoke' no YouTube para copiar o link](https://www.youtube.com/results?search_query={q_yt})")
+
+        st.markdown(f"### 📋 Fila de Espera ({len(aguardando)})")
+        if not aguardando:
+            st.info("Ninguém na fila de espera.")
+        else:
+            for idx, item in enumerate(aguardando, start=1):
+                c1, c2, c3, c4 = st.columns([3, 2, 1, 1])
+                with c1:
+                    st.markdown(f"**#{idx} — {item['cantor']}** | 🎵 *{item['musica']}* ({item['artista']})")
+                with c2:
+                    q_it = urllib.parse.quote(f"{item['musica']} {item['artista']} karaoke")
+                    st_yt = "✅ Link OK" if item.get("youtube_url") else "⚠️ Sem link"
+                    st.markdown(f"{st_yt} • [Buscar YT](https://www.youtube.com/results?search_query={q_it})")
+                with c3:
+                    if st.button("🎤 Subir", key=f"up_{item['id']}"):
+                        for c_at in cantando:
+                            atualizar_status_item_db(c_at["id"], "concluido")
+                        atualizar_status_item_db(item["id"], "cantando")
+                        st.rerun()
+                with c4:
+                    if st.button("❌ Pular", key=f"skip_{item['id']}"):
+                        atualizar_status_item_db(item["id"], "pulado")
+                        st.rerun()
+
+        st.markdown("---")
+        with st.expander("➕ Inserir Cantor Manualmente"):
+            with st.form("form_manual_admin", clear_on_submit=True):
+                m1, m2, m3, m4 = st.columns(4)
+                with m1: mc = st.text_input("Cantor / Dupla")
+                with m2: mm = st.text_input("Música")
+                with m3: ma = st.text_input("Artista")
+                with m4: mu = st.text_input("Link YouTube")
+                if st.form_submit_button("➕ Adicionar à Fila", use_container_width=True):
+                    if mc and mm:
+                        adicionar_na_fila_db(mc, mm, ma, mu)
+                        st.rerun()
+
+    with tab_rank:
+        st.subheader("🏆 Classificação Geral & Top 5 para Premiação")
+        top5 = obter_top_5_ranking(fila)
+        if not top5:
+            st.info("Nenhuma apresentação avaliada ainda.")
+        else:
+            df_r = pd.DataFrame(top5)[["cantor", "musica", "artista", "nota_media", "total_votos"]]
+            df_r.index = ["🥇 1º Lugar", "🥈 2º Lugar", "🥉 3º Lugar", "4º Lugar", "5º Lugar"][:len(df_r)]
+            st.dataframe(df_r.rename(columns={
+                "cantor": "Cantor / Dupla",
+                "musica": "Música",
+                "artista": "Artista",
+                "nota_media": "Média (1 a 5)",
+                "total_votos": "Total de Votos"
+            }), use_container_width=True)
+
+        with st.expander("🗑️ Zerar Fila e Votos (Iniciar Novo Evento)"):
+            if st.button("Limpar Tudo Agora", key="btn_zerar_tudo"):
+                limpar_evento_db()
+                st.warning("Fila e votos zerados para o novo evento!")
+                st.rerun()
+
+    with tab_visual:
+        st.subheader("🎨 Identidade Visual do Evento")
+        with st.form("form_id_visual"):
+            v1, v2 = st.columns(2)
+            with v1:
+                v_nome = st.text_input("Nome do Evento", value=cfg.get("nome_evento", "KARAOKÊ SHOW"))
+                v_sub = st.text_input("Frase de Chamada", value=cfg.get("subtitulo", ""))
+                v_logo = st.text_input("URL da Logo PNG/JPG", value=cfg.get("logo_url", ""))
+                v_url = st.text_input("URL Base deste App no Streamlit Cloud", value=cfg.get("url_base_app", ""), placeholder="https://seu-karaoke.streamlit.app")
+            with v2:
+                cp1, cp2 = st.columns(2)
+                with cp1:
+                    c_bg = st.color_picker("Fundo Principal", value=cfg.get("cor_fundo", "#0D0B14"))
+                    c_dt = st.color_picker("Destaque / Botões", value=cfg.get("cor_destaque", "#00F5D4"))
+                with cp2:
+                    c_sc = st.color_picker("Cards / Caixas", value=cfg.get("cor_secundaria", "#1E192B"))
+                    c_tx = st.color_picker("Textos", value=cfg.get("cor_texto", "#FFFFFF"))
+
+            if st.form_submit_button("💾 Salvar Identidade Visual", use_container_width=True):
+                salvar_config_db({
+                    "nome_evento": v_nome.strip(),
+                    "subtitulo": v_sub.strip(),
+                    "logo_url": v_logo.strip(),
+                    "url_base_app": v_url.strip().rstrip("/"),
+                    "cor_fundo": c_bg,
+                    "cor_secundaria": c_sc,
+                    "cor_destaque": c_dt,
+                    "cor_texto": c_tx,
+                    "pedidos_abertos": cfg.get("pedidos_abertos", True),
+                    "votacao_aberta": cfg.get("votacao_aberta", True)
+                })
+                st.success("Identidade visual atualizada!")
+                st.rerun()
+
+    with tab_telas:
+        st.subheader("📺 Distribuição das Telas & QR Code")
+        url_app = cfg.get("url_base_app", "").strip().rstrip("/")
+        if not url_app:
+            st.warning("⚠️ Informe a **URL Base deste App** na aba **🎨 Identidade Visual** para gerar os links e o QR Code.")
+        else:
+            q1, q2 = st.columns([1, 2.2])
+            with q1:
+                qr_png = gerar_qr_code_bytes(f"{url_app}/?tela=cliente")
+                st.image(qr_png, caption="QR Code (Fila + Votação)", use_container_width=True)
+                st.download_button("📥 Baixar QR Code PNG", data=qr_png, file_name="QRCode_Karaoke.png", mime="image/png", use_container_width=True)
+            with q2:
+                st.text_input("📱 Tela 4 — Celular dos Convidados (QR Code):", value=f"{url_app}/?tela=cliente")
+                st.text_input("📺 Tela 2 — TV de Retorno da Letra (F11):", value=f"{url_app}/?tela=letra")
+                st.text_input("🎥 Tela 3 — Projeção / OBS (Fundo do Evento):", value=f"{url_app}/?tela=projecao")
+                st.text_input("🟩 Tela 3 — Projeção / OBS (Fundo Verde Chroma Key):", value=f"{url_app}/?tela=projecao&chroma=1")
