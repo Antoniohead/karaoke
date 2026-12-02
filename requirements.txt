@@ -3,3 +3,4 @@ supabase
 qrcode[pil]
 pillow
 pandas
+youtube-search-python
