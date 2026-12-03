@@ -1,7 +1,6 @@
 import streamlit as st
 import pandas as pd
 import qrcode
-import base64
 import io
 import re
 import time
@@ -19,6 +18,8 @@ st.set_page_config(
     initial_sidebar_state="collapsed"
 )
 
+BUCKET_ASSETS = "karaoke-assets"
+
 # --- CONEXÃO SUPABASE ---
 @st.cache_resource
 def init_supabase() -> Client:
@@ -32,32 +33,45 @@ except Exception:
     st.error("⚠️ Configure `SUPABASE_URL` e `SUPABASE_KEY` nos Secrets do Streamlit Cloud.")
     st.stop()
 
-# Token único por sessão para controle de votos por aparelho
 if "device_token" not in st.session_state:
     st.session_state["device_token"] = str(uuid.uuid4())
 
-# --- UTILITÁRIOS DE IMAGEM E MOLDURA ---
-def arquivo_para_data_url(uploaded_file, max_width=1920):
-    """Converte imagem enviada (PNG/JPG) em Data URL otimizado para salvar no banco."""
-    if uploaded_file is None:
-        return ""
+# --- UTILITÁRIOS DE IMAGEM, STORAGE E QR CODE ---
+def preparar_imagem_bytes(uploaded_file, max_width=1920):
+    """Redimensiona se necessário e retorna (bytes_imagem, content_type, extensao)."""
     img = Image.open(uploaded_file)
-    formato = "PNG" if uploaded_file.type == "image/png" else "JPEG"
+    eh_png = uploaded_file.type == "image/png" or (uploaded_file.name or "").lower().endswith(".png")
     if img.width > max_width:
         ratio = max_width / float(img.width)
         nova_alt = int(float(img.height) * ratio)
         img = img.resize((max_width, nova_alt), Image.Resampling.LANCZOS)
+
     buf = io.BytesIO()
-    if formato == "PNG":
+    if eh_png:
         img.save(buf, format="PNG", optimize=True)
-        mime = "image/png"
+        return buf.getvalue(), "image/png", "png"
     else:
         if img.mode in ("RGBA", "P"):
             img = img.convert("RGB")
-        img.save(buf, format="JPEG", quality=85, optimize=True)
-        mime = "image/jpeg"
-    b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
-    return f"data:{mime};base64,{b64}"
+        img.save(buf, format="JPEG", quality=88, optimize=True)
+        return buf.getvalue(), "image/jpeg", "jpg"
+
+def upload_asset_storage(uploaded_file, prefixo="asset", max_width=1920):
+    """Envia logo ou moldura para o bucket karaoke-assets e retorna a URL pública."""
+    if uploaded_file is None:
+        return ""
+    raw_bytes, mime_type, ext = preparar_imagem_bytes(uploaded_file, max_width=max_width)
+    caminho = f"eventos/{prefixo}_{uuid.uuid4().hex[:10]}.{ext}"
+
+    supabase.storage.from_(BUCKET_ASSETS).upload(
+        path=caminho,
+        file=raw_bytes,
+        file_options={"content-type": mime_type, "upsert": "true"}
+    )
+    public_url = supabase.storage.from_(BUCKET_ASSETS).get_public_url(caminho)
+    if isinstance(public_url, dict):
+        return public_url.get("publicUrl") or public_url.get("public_url") or ""
+    return str(public_url or "").strip()
 
 def gerar_qr_code_bytes(link):
     qr = qrcode.QRCode(version=1, box_size=10, border=2)
@@ -100,7 +114,21 @@ def carregar_config():
     }
 
 def salvar_config_db(dados):
-    supabase.table("karaoke_config").upsert({"id": 1, **dados}).execute()
+    payload = {
+        "id": 1,
+        "nome_evento": dados.get("nome_evento", "KARAOKÊ SHOW"),
+        "subtitulo": dados.get("subtitulo", ""),
+        "cor_fundo": dados.get("cor_fundo", "#07133B"),
+        "cor_secundaria": dados.get("cor_secundaria", "#0D256E"),
+        "cor_destaque": dados.get("cor_destaque", "#00E5FF"),
+        "cor_texto": dados.get("cor_texto", "#FFFFFF"),
+        "logo_url": dados.get("logo_url", ""),
+        "moldura_url": dados.get("moldura_url", ""),
+        "pedidos_abertos": bool(dados.get("pedidos_abertos", True)),
+        "votacao_aberta": bool(dados.get("votacao_aberta", True)),
+        "url_base_app": dados.get("url_base_app", "")
+    }
+    supabase.table("karaoke_config").upsert(payload).execute()
 
 def carregar_fila():
     try:
@@ -179,7 +207,7 @@ cor_fundo = "#00FF00" if (tela_ativa == "projecao" and chroma_mode) else (cfg.ge
 cor_sec = cfg.get("cor_secundaria") or "#0D256E"
 cor_dest = cfg.get("cor_destaque") or "#00E5FF"
 cor_txt = cfg.get("cor_texto") or "#FFFFFF"
-moldura_src = cfg.get("moldura_url", "").strip()
+moldura_src = (cfg.get("moldura_url") or "").strip()
 
 bg_css = f"background-color: {cor_fundo};"
 if moldura_src and tela_ativa in ("projecao", "letra") and not chroma_mode:
@@ -416,7 +444,7 @@ elif tela_ativa == "projecao":
     cantando = [i for i in fila if i["status"] == "cantando"]
     aguardando = [i for i in fila if i["status"] == "aguardando"]
     top5 = obter_top_5_ranking(fila)
-    url_base = cfg.get("url_base_app", "").strip().rstrip("/")
+    url_base = (cfg.get("url_base_app") or "").strip().rstrip("/")
     link_cliente = f"{url_base}/?tela=cliente" if url_base else ""
 
     col_p_esq, col_p_centro, col_p_dir = st.columns([1.05, 2.1, 1.05])
@@ -612,8 +640,8 @@ else:
                 st.rerun()
 
     with tab_visual:
-        st.subheader("🎨 Personalização Multi-Eventos (Cores, Logo e Moldura)")
-        st.markdown("Troque facilmente a identidade visual a cada evento: suba a **Logo** e a **Moldura 16:9** do cliente e ajuste as cores.")
+        st.subheader("🎨 Personalização Multi-Eventos (Supabase Storage)")
+        st.markdown("Envie a **Logo** e a **Moldura 16:9** do evento para o bucket `karaoke-assets` e salve as cores.")
 
         with st.form("form_id_visual"):
             v1, v2 = st.columns(2)
@@ -622,7 +650,7 @@ else:
                 v_sub = st.text_input("Frase de Chamada", value=cfg.get("subtitulo", ""))
                 v_url = st.text_input("URL Base deste App no Streamlit Cloud", value=cfg.get("url_base_app", ""), placeholder="https://seu-karaoke.streamlit.app")
 
-                st.markdown("#### 🖼️ Upload da Logo e Moldura do Evento")
+                st.markdown("#### 🖼️ Upload para Supabase Storage (`karaoke-assets`)")
                 up_logo = st.file_uploader("Enviar Nova Logo (PNG/JPG)", type=["png", "jpg", "jpeg"], key="up_logo_ev")
                 up_moldura = st.file_uploader("Enviar Nova Moldura 16:9 (PNG/JPG)", type=["png", "jpg", "jpeg"], key="up_mold_ev")
 
@@ -643,33 +671,37 @@ else:
                     c_tx = st.color_picker("Textos", value=cfg.get("cor_texto", "#FFFFFF"))
 
                 if cfg.get("logo_url"):
-                    st.image(cfg["logo_url"], caption="Logo Atual Ativa", width=150)
+                    st.image(cfg["logo_url"], caption="Logo Atual no Storage", width=150)
                 if cfg.get("moldura_url"):
-                    st.image(cfg["moldura_url"], caption="Moldura 16:9 Atual Ativa", width=260)
+                    st.image(cfg["moldura_url"], caption="Moldura 16:9 Atual no Storage", width=260)
 
             if st.form_submit_button("💾 Aplicar Identidade Visual do Evento", use_container_width=True):
-                logo_final = "" if remover_logo else (arquivo_para_data_url(up_logo, max_width=600) if up_logo else cfg.get("logo_url", ""))
-                moldura_final = "" if remover_moldura else (arquivo_para_data_url(up_moldura, max_width=1920) if up_moldura else cfg.get("moldura_url", ""))
+                try:
+                    logo_final = "" if remover_logo else (upload_asset_storage(up_logo, prefixo="logo", max_width=800) if up_logo else cfg.get("logo_url", ""))
+                    moldura_final = "" if remover_moldura else (upload_asset_storage(up_moldura, prefixo="moldura", max_width=1920) if up_moldura else cfg.get("moldura_url", ""))
 
-                salvar_config_db({
-                    "nome_evento": v_nome.strip(),
-                    "subtitulo": v_sub.strip(),
-                    "logo_url": logo_final,
-                    "moldura_url": moldura_final,
-                    "url_base_app": v_url.strip().rstrip("/"),
-                    "cor_fundo": c_bg,
-                    "cor_secundaria": c_sc,
-                    "cor_destaque": c_dt,
-                    "cor_texto": c_tx,
-                    "pedidos_abertos": cfg.get("pedidos_abertos", True),
-                    "votacao_aberta": cfg.get("votacao_aberta", True)
-                })
-                st.success("✅ Identidade visual, logo e moldura atualizadas em todas as telas!")
-                st.rerun()
+                    salvar_config_db({
+                        "nome_evento": v_nome.strip(),
+                        "subtitulo": v_sub.strip(),
+                        "logo_url": logo_final,
+                        "moldura_url": moldura_final,
+                        "url_base_app": v_url.strip().rstrip("/"),
+                        "cor_fundo": c_bg,
+                        "cor_secundaria": c_sc,
+                        "cor_destaque": c_dt,
+                        "cor_texto": c_tx,
+                        "pedidos_abertos": cfg.get("pedidos_abertos", True),
+                        "votacao_aberta": cfg.get("votacao_aberta", True)
+                    })
+                    st.success("✅ Identidade visual salva e enviada para o Supabase Storage!")
+                    time.sleep(0.8)
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"❌ Falha ao salvar/enviar para o Storage: {e}")
 
     with tab_telas:
         st.subheader("📺 Distribuição das Telas & QR Code")
-        url_app = cfg.get("url_base_app", "").strip().rstrip("/")
+        url_app = (cfg.get("url_base_app") or "").strip().rstrip("/")
         if not url_app:
             st.warning("⚠️ Informe a **URL Base deste App** na aba **🎨 Identidade Visual & Moldura** para gerar os links e o QR Code.")
         else:
